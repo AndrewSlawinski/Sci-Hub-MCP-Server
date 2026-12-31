@@ -2,13 +2,33 @@ from typing import Any, List, Dict, Optional, Union
 import asyncio
 import logging
 from mcp.server.fastmcp import FastMCP
-from sci_hub_search import search_paper_by_doi, search_paper_by_title, search_papers_by_keyword, download_paper
+from sci_hub_search import (
+    search_paper_by_doi,
+    search_paper_by_title,
+    search_papers_by_keyword,
+    download_paper,
+)
 
 # Setup logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
 # Initialize FastMCP server
 mcp = FastMCP("scihub")
+
+
+async def _run(fn, *args, timeout):
+    """Run a blocking search in a thread, with a backstop timeout.
+
+    The sync functions in sci_hub_search are themselves deadline-bounded
+    (every HTTP request has a timeout, budgets are checked between
+    attempts), so this wait_for only fires if something unexpected
+    stalls. It cannot cancel the thread; it exists so the MCP tool
+    always answers instead of hanging the client.
+    """
+    return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout=timeout)
+
 
 @mcp.tool()
 async def search_scihub_by_doi(doi: str) -> Dict[str, Any]:
@@ -31,10 +51,12 @@ async def search_scihub_by_doi(doi: str) -> Dict[str, Any]:
             - error: Error message if search failed
     """
     try:
-        result = await asyncio.to_thread(search_paper_by_doi, doi)
-        return result
+        return await _run(search_paper_by_doi, doi, timeout=35)
+    except asyncio.TimeoutError:
+        return {"doi": doi, "status": "not_found", "reason": "timeout"}
     except Exception as e:
         return {"error": f"An error occurred while searching by DOI: {str(e)}"}
+
 
 @mcp.tool()
 async def search_scihub_by_title(title: str) -> Dict[str, Any]:
@@ -56,14 +78,20 @@ async def search_scihub_by_title(title: str) -> Dict[str, Any]:
             - error: Error message if search failed
     """
     try:
-        result = await asyncio.to_thread(search_paper_by_title, title)
-        return result
+        return await _run(search_paper_by_title, title, timeout=35)
+    except asyncio.TimeoutError:
+        return {"title": title, "status": "not_found", "reason": "timeout"}
     except Exception as e:
         return {"error": f"An error occurred while searching by title: {str(e)}"}
 
+
 @mcp.tool()
-async def search_scihub_by_keyword(keyword: str, num_results: int = 10) -> List[Dict[str, Any]]:
-    logging.info(f"Searching for papers with keyword: {keyword}, number of results: {num_results}")
+async def search_scihub_by_keyword(
+    keyword: str, num_results: int = 10
+) -> List[Dict[str, Any]]:
+    logging.info(
+        f"Searching for papers with keyword: {keyword}, number of results: {num_results}"
+    )
     """
     Search for papers on Sci-Hub using a keyword.
 
@@ -84,10 +112,12 @@ async def search_scihub_by_keyword(keyword: str, num_results: int = 10) -> List[
             - error: Error message if search failed
     """
     try:
-        results = await asyncio.to_thread(search_papers_by_keyword, keyword, num_results)
-        return results
+        return await _run(search_papers_by_keyword, keyword, num_results, timeout=100)
+    except asyncio.TimeoutError:
+        return [{"error": "Keyword search timed out"}]
     except Exception as e:
         return [{"error": f"An error occurred while searching by keyword: {str(e)}"}]
+
 
 @mcp.tool()
 async def download_scihub_pdf(pdf_url: str, output_path: str) -> str:
@@ -108,13 +138,14 @@ async def download_scihub_pdf(pdf_url: str, output_path: str) -> str:
              - Error message with exception details if an error occurred
     """
     try:
-        success = await asyncio.to_thread(download_paper, pdf_url, output_path)
+        success = await _run(download_paper, pdf_url, output_path, timeout=70)
         if success:
             return f"PDF successfully downloaded to {output_path}"
         else:
             return f"Failed to download PDF to {output_path}"
     except Exception as e:
         return f"An error occurred while downloading PDF: {str(e)}"
+
 
 @mcp.tool()
 async def get_paper_metadata(doi: str) -> Dict[str, Any]:
@@ -138,24 +169,25 @@ async def get_paper_metadata(doi: str) -> Dict[str, Any]:
     """
     try:
         # First search for the paper by DOI
-        paper_info = await asyncio.to_thread(search_paper_by_doi, doi)
-        
-        if paper_info.get('status') == 'success':
+        paper_info = await _run(search_paper_by_doi, doi, timeout=35)
+
+        if paper_info.get("status") == "success":
             # Extract and return metadata
             return {
-                'doi': doi,
-                'title': paper_info.get('title', ''),
-                'author': paper_info.get('author', ''),
-                'year': paper_info.get('year', ''),
-                'pdf_url': paper_info.get('pdf_url', ''),
-                'status': 'success'
+                "doi": doi,
+                "title": paper_info.get("title", ""),
+                "author": paper_info.get("author", ""),
+                "year": paper_info.get("year", ""),
+                "pdf_url": paper_info.get("pdf_url", ""),
+                "status": "success",
             }
         else:
             return {"error": f"Could not find metadata for paper with DOI {doi}"}
     except Exception as e:
         return {"error": f"An error occurred while getting metadata: {str(e)}"}
 
+
 if __name__ == "__main__":
     logging.info("Starting Sci-Hub MCP Server")
     # Initialize and run the server
-    mcp.run(transport='stdio')
+    mcp.run(transport="stdio")
